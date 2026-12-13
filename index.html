@@ -1,0 +1,514 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SQL 查詢規劃器視覺化（sql-planner）</title>
+<style>
+:root{--bg:#0f172a;--card:#1e293b;--ink:#e2e8f0;--mut:#94a3b8;--acc:#38bdf8;--ok:#4ade80;--warn:#fbbf24;--bad:#f87171;--line:#334155}
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,"Noto Sans TC",sans-serif;background:var(--bg);color:var(--ink);line-height:1.55}
+header,main,footer{max-width:1080px;margin:0 auto;padding:16px}
+h1{font-size:1.5rem;margin:.2em 0}h2{font-size:1.1rem;margin:.2em 0 .5em}h3{font-size:1rem}
+.sub{color:var(--mut)}.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;margin:14px 0}
+textarea,input,select,button{font:inherit;border-radius:8px;border:1px solid var(--line);background:#0b1220;color:var(--ink);padding:9px}
+textarea{width:100%;min-height:96px;font-family:ui-monospace,Menlo,monospace}
+button{background:#0369a1;border-color:#0284c7;cursor:pointer;min-height:44px;padding:9px 16px}
+button.secondary{background:#334155}button:active{transform:translateY(1px)}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}.row>*{flex:0 1 auto}
+.grid{display:grid;grid-template-columns:1fr;gap:14px}@media(min-width:820px){.grid{grid-template-columns:1fr 1fr}}
+table{border-collapse:collapse;width:100%;font-size:.88rem;display:block;overflow-x:auto}
+th,td{border:1px solid var(--line);padding:5px 8px;text-align:left;white-space:nowrap}th{background:#0b1220}
+.mono{font-family:ui-monospace,Menlo,monospace}.mut{color:var(--mut)}.ok{color:var(--ok)}.warn{color:var(--warn)}.bad{color:var(--bad)}
+.plan{font-family:ui-monospace,Menlo,monospace;font-size:.88rem;overflow-x:auto}
+.node{border-left:3px solid var(--acc);padding:4px 0 4px 12px;margin:6px 0 6px 8px}
+.node .cost{color:var(--warn)}.node .rows{color:var(--ok)}
+label.idx{display:flex;gap:8px;align-items:center;padding:7px 0;border-bottom:1px dashed var(--line);cursor:pointer}
+label.idx input{width:20px;height:20px;flex:0 0 auto}
+.pill{display:inline-block;border:1px solid var(--line);border-radius:999px;padding:1px 9px;font-size:.8rem;color:var(--mut)}
+.err{background:#450a0a;border:1px solid var(--bad);border-radius:8px;padding:10px;white-space:pre-wrap}
+.note{background:#172554;border:1px solid #1d4ed8;border-radius:8px;padding:10px}
+footer{color:var(--mut);font-size:.88rem;border-top:1px solid var(--line)}
+code{background:#0b1220;padding:1px 5px;border-radius:4px}
+</style>
+</head>
+<body>
+<header>
+<h1>🗄️ SQL 查詢規劃器視覺化</h1>
+<p class="sub">輸入一條 SELECT，看看規劃器如何用統計資訊估計選擇率（selectivity）、比較 Seq Scan / Index Scan 與三種 Join 的成本，並選出最便宜的實體計畫。開關索引，計畫立刻改變。</p>
+</header>
+<main>
+<section class="card">
+<h2>1. 範例查詢</h2>
+<div class="row" id="presets"></div>
+<h2 style="margin-top:14px">2. SQL（支援子集）</h2>
+<textarea id="sql" aria-label="SQL 查詢">SELECT u.name, o.id, o.total
+FROM users u
+JOIN orders o ON o.user_id = u.id
+WHERE u.country = 'TW' AND o.total &gt; 500
+ORDER BY o.total DESC
+LIMIT 20</textarea>
+<p class="mut">支援：<code>SELECT 欄位/* /COUNT(*)/SUM(x)</code>、<code>FROM 表 [別名]</code>、<code>[INNER] JOIN 表 ON a.x = b.y</code>（可多個）、<code>WHERE 條件 AND 條件</code>（<code>= &lt; &gt; &lt;= &gt;= &lt;&gt; != LIKE IN IS NULL</code>）、<code>GROUP BY</code>、<code>ORDER BY 欄位 [ASC|DESC]</code>、<code>LIMIT n</code>。不支援子查詢、OR、HAVING、DISTINCT、函數運算式——這是教學簡化，見頁尾說明。</p>
+<div class="row"><button id="run">▶ 產生計畫</button><span id="summary" class="pill"></span></div>
+<div id="error"></div>
+</section>
+
+<div class="grid">
+<section class="card"><h2>邏輯計畫（Logical Plan）</h2><div id="logical" class="plan"></div></section>
+<section class="card"><h2>實體計畫（Physical Plan，含估計成本）</h2><div id="physical" class="plan"></div>
+<p class="mut">成本單位為任意的「成本單位」（約略比照 PostgreSQL 的 page / cpu 成本常數）。rows 為估計輸出列數。</p></section>
+</div>
+
+<section class="card"><h2>選擇率估計明細</h2><div id="sel"></div>
+<p class="mut">等值條件：<code>1 / n_distinct</code>；數值範圍：用 min/max 線性內插；<code>IN</code>：<code>k / n_distinct</code>；<code>LIKE '前綴%'</code>：固定 0.01（簡化）；多個 AND 條件相乘（<strong>獨立性假設</strong>，真實資料常相關，這是估計誤差的主因之一）。</p></section>
+
+<div class="grid">
+<section class="card"><h2>索引開關（試著關掉再看計畫）</h2><div id="indexes"></div></section>
+<section class="card"><h2>內建範例資料表與統計</h2><div id="tables"></div>
+<p class="mut">統計數字為虛構的教學範例（類似 pg_stats 的 n_distinct / min / max），不是任何真實資料庫。</p></section>
+</div>
+
+<section class="card"><h2>成本模型（簡化版）</h2>
+<ul>
+<li><strong>Seq Scan</strong>：<code>pages × 1.0 + rows × 0.01</code></li>
+<li><strong>Index Scan</strong>：<code>4（B-tree 下降）+ 命中列數 × (0.5 隨機頁面 + 0.01)</code>——命中越少越划算，命中太多時 Seq Scan 反而便宜。</li>
+<li><strong>Nested Loop Join</strong>：外表成本 + 外表列數 × 內表重掃成本（內表有索引時用 Index Scan，否則整表重掃）。外表很小時最划算。</li>
+<li><strong>Hash Join</strong>：兩表掃描 + 建 hash 表（小表 × 0.02）+ 探測（大表 × 0.01）。大表等值 join 的常勝軍。</li>
+<li><strong>Merge Join</strong>：兩表掃描 + 排序成本 <code>n·log₂n × 0.02</code> + 合併掃描；若已有索引提供排序可省排序（本教學版未實作此最佳化，誠實標示）。</li>
+<li><strong>Sort</strong>：<code>n·log₂n × 0.02</code>；<strong>HashAggregate</strong>：輸入成本 + 列數 × 0.02，輸出列數以 GROUP BY 欄位 n_distinct 乘積估計（上限為輸入列數）。</li>
+</ul>
+<div class="note">⚠️ 簡化聲明：真實規劃器（PostgreSQL/MySQL）還考慮快取、平行、相關子查詢、直方圖、多欄統計、join 順序搜尋（本頁 join 順序固定為書寫順序、左深樹）等。本頁是把核心想法縮小到可互動的教學模型，成本數字不可與真實 EXPLAIN 直接對照。</div>
+</section>
+</main>
+<footer>
+<p>免責聲明：本網站僅供教育與學習用途（educational use only），所有資料表、統計與成本皆為虛構教學範例，估計結果不保證與任何真實資料庫一致；正式調校請以目標資料庫的 EXPLAIN / EXPLAIN ANALYZE 為準。全部運算在本機瀏覽器執行，不蒐集、不上傳任何資料。</p>
+</footer>
+<script>
+'use strict';
+/* ---------- 範例資料表 ---------- */
+var TABLES={
+ users:{rows:100000,pages:1250,columns:{
+   id:{type:'int',ndistinct:100000,min:1,max:100000,nullfrac:0},
+   name:{type:'text',ndistinct:95000,nullfrac:0},
+   email:{type:'text',ndistinct:100000,nullfrac:0},
+   country:{type:'text',ndistinct:40,nullfrac:0.02},
+   age:{type:'int',ndistinct:90,min:0,max:99,nullfrac:0.05},
+   created_at:{type:'date',ndistinct:3000,nullfrac:0}}},
+ orders:{rows:1000000,pages:12500,columns:{
+   id:{type:'int',ndistinct:1000000,min:1,max:1000000,nullfrac:0},
+   user_id:{type:'int',ndistinct:98000,min:1,max:100000,nullfrac:0},
+   total:{type:'numeric',ndistinct:50000,min:0,max:10000,nullfrac:0},
+   status:{type:'text',ndistinct:5,nullfrac:0},
+   created_at:{type:'date',ndistinct:3000,nullfrac:0}}},
+ products:{rows:50000,pages:625,columns:{
+   id:{type:'int',ndistinct:50000,min:1,max:50000,nullfrac:0},
+   name:{type:'text',ndistinct:48000,nullfrac:0},
+   category:{type:'text',ndistinct:25,nullfrac:0.01},
+   price:{type:'numeric',ndistinct:20000,min:0,max:5000,nullfrac:0}}},
+ order_items:{rows:3000000,pages:37500,columns:{
+   id:{type:'int',ndistinct:3000000,min:1,max:3000000,nullfrac:0},
+   order_id:{type:'int',ndistinct:1000000,min:1,max:1000000,nullfrac:0},
+   product_id:{type:'int',ndistinct:50000,min:1,max:50000,nullfrac:0},
+   qty:{type:'int',ndistinct:20,min:1,max:20,nullfrac:0}}}
+};
+var INDEXES=[
+ {name:'users_pkey',table:'users',column:'id'},
+ {name:'users_email_idx',table:'users',column:'email'},
+ {name:'users_country_idx',table:'users',column:'country'},
+ {name:'orders_pkey',table:'orders',column:'id'},
+ {name:'orders_user_id_idx',table:'orders',column:'user_id'},
+ {name:'orders_status_idx',table:'orders',column:'status'},
+ {name:'products_pkey',table:'products',column:'id'},
+ {name:'products_category_idx',table:'products',column:'category'},
+ {name:'order_items_order_id_idx',table:'order_items',column:'order_id'},
+ {name:'order_items_product_id_idx',table:'order_items',column:'product_id'}
+];
+function defaultIndexState(){var s={};INDEXES.forEach(function(i){s[i.name]=true;});return s;}
+
+/* ---------- 成本常數 ---------- */
+var COST={seqPage:1.0,randomPage:0.5,cpuTuple:0.01,cpuOp:0.0025,indexDescent:4,hashBuild:0.02,hashProbe:0.01,sortPerCmp:0.02};
+function seqScanCost(table){var t=TABLES[table];return t.pages*COST.seqPage+t.rows*COST.cpuTuple;}
+function indexScanCost(table,matchedRows){return COST.indexDescent+matchedRows*(COST.randomPage+COST.cpuTuple);}
+function sortCost(n){return n<=1?0:n*Math.log2(n)*COST.sortPerCmp;}
+
+/* ---------- Tokenizer ---------- */
+function tokenize(sql){
+  var toks=[],i=0,s=String(sql);
+  while(i<s.length){
+    var c=s[i];
+    if(/\s/.test(c)){i++;continue;}
+    if(c==='-'&&s[i+1]==='-'){while(i<s.length&&s[i]!=='\n')i++;continue;}
+    if(c==="'"){var j=i+1,out='';while(j<s.length){if(s[j]==="'"){if(s[j+1]==="'"){out+="'";j+=2;}else break;}else{out+=s[j];j++;}}
+      if(j>=s.length)throw new Error('字串常數未結束（缺右引號）');toks.push({t:'string',v:out});i=j+1;continue;}
+    if(/[0-9]/.test(c)||(c==='.'&&/[0-9]/.test(s[i+1]||''))){var m=/^\d+(\.\d+)?/.exec(s.slice(i));toks.push({t:'number',v:parseFloat(m[0])});i+=m[0].length;continue;}
+    if(/[A-Za-z_]/.test(c)){var m2=/^[A-Za-z_][A-Za-z0-9_]*/.exec(s.slice(i));toks.push({t:'ident',v:m2[0]});i+=m2[0].length;continue;}
+    var two=s.slice(i,i+2);
+    if(['<=','>=','<>','!='].indexOf(two)>=0){toks.push({t:'op',v:two});i+=2;continue;}
+    if('=<>(),.*;-'.indexOf(c)>=0){toks.push({t:'op',v:c});i++;continue;}
+    throw new Error('無法辨識的字元：'+c);
+  }
+  toks.push({t:'eof',v:''});return toks;
+}
+var KEYWORDS=['SELECT','FROM','WHERE','JOIN','INNER','LEFT','RIGHT','ON','GROUP','ORDER','BY','LIMIT','AND','OR','AS','ASC','DESC','LIKE','IN','IS','NULL','COUNT','SUM','AVG','MIN','MAX'];
+function isKw(tok,kw){return tok&&tok.t==='ident'&&tok.v.toUpperCase()===kw;}
+
+/* ---------- Parser（SELECT 子集） ---------- */
+function parseSQL(sql){
+  var toks=tokenize(sql),pos=0;
+  function peek(){return toks[pos];}
+  function next(){return toks[pos++];}
+  function expectKw(kw){if(!isKw(peek(),kw))throw new Error('預期 '+kw+'，但看到「'+(peek().v||'結尾')+'」');next();}
+  function expectOp(op){if(!(peek().t==='op'&&peek().v===op))throw new Error('預期 '+op+'，但看到「'+(peek().v||'結尾')+'」');next();}
+  function parseColumnRef(){
+    var a=next();if(a.t!=='ident')throw new Error('預期欄位名稱，看到「'+a.v+'」');
+    if(peek().t==='op'&&peek().v==='.'){next();var b=next();
+      if(b.t==='op'&&b.v==='*')return{qualifier:a.v,column:'*'};
+      if(b.t!=='ident')throw new Error('「.」後面預期欄位名稱');
+      return{qualifier:a.v,column:b.v.toLowerCase()};}
+    return{qualifier:null,column:a.v.toLowerCase()};
+  }
+  function parseLiteral(){
+    var sign=1;
+    if(peek().t==='op'&&peek().v==='-'){next();sign=-1;}
+    var t=next();
+    if(t.t==='number')return{kind:'number',value:sign*t.v};
+    if(sign<0)throw new Error('負號後面預期數字');
+    if(t.t==='string')return{kind:'string',value:t.v};
+    if(isKw(t,'NULL'))return{kind:'null',value:null};
+    throw new Error('預期常數（數字或字串），看到「'+t.v+'」');
+  }
+  function parseCondition(){
+    var col=parseColumnRef();
+    if(isKw(peek(),'IS')){next();var neg=false;if(isKw(peek(),'NOT')){next();neg=true;}expectKw('NULL');
+      return{column:col,op:neg?'IS NOT NULL':'IS NULL',value:null};}
+    if(isKw(peek(),'LIKE')){next();var v=parseLiteral();if(v.kind!=='string')throw new Error('LIKE 後面需要字串樣式');
+      return{column:col,op:'LIKE',value:v};}
+    if(isKw(peek(),'IN')){next();expectOp('(');var vals=[parseLiteral()];
+      while(peek().t==='op'&&peek().v===','){next();vals.push(parseLiteral());}
+      expectOp(')');return{column:col,op:'IN',value:{kind:'list',value:vals}};}
+    var op=next();
+    if(op.t!=='op'||['=','<','>','<=','>=','<>','!='].indexOf(op.v)<0)
+      throw new Error('預期比較運算子（= < > <= >= <> != LIKE IN IS NULL），看到「'+op.v+'」');
+    return{column:col,op:op.v,value:parseLiteral()};
+  }
+  function parseTableRef(){
+    var t=next();if(t.t!=='ident')throw new Error('預期資料表名稱');
+    var name=t.v.toLowerCase();
+    if(!TABLES[name])throw new Error('未知資料表：'+name+'（可用：'+Object.keys(TABLES).join(', ')+'）');
+    var alias=name;
+    if(isKw(peek(),'AS')){next();var a=next();if(a.t!=='ident')throw new Error('AS 後面預期別名');alias=a.v.toLowerCase();}
+    else if(peek().t==='ident'&&KEYWORDS.indexOf(peek().v.toUpperCase())<0){alias=next().v.toLowerCase();}
+    return{table:name,alias:alias};
+  }
+
+  expectKw('SELECT');
+  var select=[];
+  for(;;){
+    if(peek().t==='op'&&peek().v==='*'){next();select.push({star:true});}
+    else if(peek().t==='ident'&&['COUNT','SUM','AVG','MIN','MAX'].indexOf(peek().v.toUpperCase())>=0&&toks[pos+1]&&toks[pos+1].v==='('){
+      var fn=next().v.toUpperCase();expectOp('(');
+      var arg=(peek().t==='op'&&peek().v==='*')?(next(),{star:true}):parseColumnRef();
+      expectOp(')');select.push({agg:fn,arg:arg});
+    } else select.push({col:parseColumnRef()});
+    if(isKw(peek(),'AS')){next();next();}
+    if(peek().t==='op'&&peek().v===','){next();continue;}
+    break;
+  }
+  expectKw('FROM');
+  var from=parseTableRef(),joins=[];
+  while(isKw(peek(),'JOIN')||isKw(peek(),'INNER')){
+    if(isKw(peek(),'INNER'))next();
+    expectKw('JOIN');
+    var jt=parseTableRef();expectKw('ON');
+    var left=parseColumnRef();expectOp('=');var right=parseColumnRef();
+    joins.push({table:jt.table,alias:jt.alias,on:{left:left,right:right}});
+  }
+  var where=[];
+  if(isKw(peek(),'WHERE')){next();where.push(parseCondition());
+    while(isKw(peek(),'AND')){next();where.push(parseCondition());}
+    if(isKw(peek(),'OR'))throw new Error('本教學版不支援 OR（請改用 IN 或拆成多條查詢）');}
+  var groupBy=[];
+  if(isKw(peek(),'GROUP')){next();expectKw('BY');groupBy.push(parseColumnRef());
+    while(peek().t==='op'&&peek().v===','){next();groupBy.push(parseColumnRef());}}
+  var orderBy=[];
+  if(isKw(peek(),'ORDER')){next();expectKw('BY');
+    for(;;){var c=parseColumnRef(),dir='ASC';
+      if(isKw(peek(),'ASC'))next();else if(isKw(peek(),'DESC')){next();dir='DESC';}
+      orderBy.push({column:c,dir:dir});
+      if(peek().t==='op'&&peek().v===','){next();continue;}break;}}
+  var limit=null;
+  if(isKw(peek(),'LIMIT')){next();var n=next();if(n.t!=='number'||n.v<0)throw new Error('LIMIT 後面需要非負整數');limit=Math.floor(n.v);}
+  if(peek().t==='op'&&peek().v===';')next();
+  if(peek().t!=='eof')throw new Error('無法解析的尾段：「'+peek().v+'」附近（不支援的子句？）');
+  return{select:select,from:from,joins:joins,where:where,groupBy:groupBy,orderBy:orderBy,limit:limit};
+}
+
+/* ---------- 選擇率 ---------- */
+function colStats(table,column){
+  var t=TABLES[table];if(!t)throw new Error('未知資料表：'+table);
+  var c=t.columns[column];if(!c)throw new Error('資料表 '+table+' 沒有欄位 '+column+'（有：'+Object.keys(t.columns).join(', ')+'）');
+  return c;
+}
+function clamp01(x){return Math.min(1,Math.max(0,x));}
+function selectivity(cond,table){
+  var st=colStats(table,cond.column.column),nd=Math.max(1,st.ndistinct),op=cond.op;
+  if(op==='IS NULL')return clamp01(st.nullfrac||0);
+  if(op==='IS NOT NULL')return clamp01(1-(st.nullfrac||0));
+  if(op==='=')return clamp01(1/nd);
+  if(op==='!='||op==='<>')return clamp01(1-1/nd);
+  if(op==='IN')return clamp01(cond.value.value.length/nd);
+  if(op==='LIKE'){var pat=String(cond.value.value);
+    if(pat[0]==='%')return 0.1;            /* 前導 %：索引也幫不上忙（簡化估計） */
+    if(pat.indexOf('%')>=0)return 0.01;    /* 前綴比對 */
+    return clamp01(1/nd);}
+  if(['<','<=','>','>='].indexOf(op)>=0){
+    var v=cond.value;
+    if(v.kind==='number'&&st.min!=null&&st.max!=null&&st.max>st.min){
+      var frac=(v.value-st.min)/(st.max-st.min);
+      return clamp01((op[0]==='<')?frac:1-frac);
+    }
+    return (op==='<'||op==='>')?0.3333:0.3333; /* 無統計時的預設（簡化） */
+  }
+  throw new Error('不支援的運算子：'+op);
+}
+function condText(cond){
+  var c=(cond.column.qualifier?cond.column.qualifier+'.':'')+cond.column.column;
+  if(cond.op==='IS NULL'||cond.op==='IS NOT NULL')return c+' '+cond.op;
+  if(cond.op==='IN')return c+' IN ('+cond.value.value.map(litText).join(', ')+')';
+  return c+' '+cond.op+' '+litText(cond.value);
+}
+function litText(v){return v.kind==='string'?"'"+v.value+"'":String(v.value);}
+
+/* ---------- 規劃 ---------- */
+function resolveAlias(ast,ref){
+  var refs=[ast.from].concat(ast.joins);
+  if(ref.qualifier){
+    for(var i=0;i<refs.length;i++)if(refs[i].alias===ref.qualifier||refs[i].table===ref.qualifier)return refs[i];
+    throw new Error('未知別名：'+ref.qualifier);
+  }
+  var found=refs.filter(function(r){return TABLES[r.table].columns[ref.column];});
+  if(found.length===0)throw new Error('找不到欄位 '+ref.column+'（任何已引用資料表都沒有）');
+  if(found.length>1)throw new Error('欄位 '+ref.column+' 有歧義，請加別名前綴（如 '+found[0].alias+'.'+ref.column+'）');
+  return found[0];
+}
+function enabledIndexes(indexState,table,column){
+  return INDEXES.filter(function(ix){return ix.table===table&&(!column||ix.column===column)&&indexState[ix.name];});
+}
+/* 選掃描方式：回傳 {type,cost,rows,index,alternatives} */
+function chooseScan(table,conds,indexState){
+  var t=TABLES[table],sel=1;
+  conds.forEach(function(c){sel*=selectivity(c,table);});
+  var outRows=Math.max(conds.length?1:0,Math.round(t.rows*sel));
+  if(conds.length===0)outRows=t.rows;
+  var seq={type:'Seq Scan',cost:seqScanCost(table)+t.rows*conds.length*COST.cpuOp,rows:outRows};
+  var best=seq,alts=[seq];
+  /* 可用索引：等值/IN/前綴 LIKE/範圍條件落在索引欄位上 */
+  conds.forEach(function(c){
+    var usable=(c.op==='='||c.op==='IN'||['<','<=','>','>='].indexOf(c.op)>=0||
+      (c.op==='LIKE'&&String(c.value.value)[0]!=='%'));
+    if(!usable)return;
+    enabledIndexes(indexState,table,c.column.column).forEach(function(ix){
+      var matched=Math.max(1,Math.round(t.rows*selectivity(c,table)));
+      var cand={type:'Index Scan',index:ix.name,cost:indexScanCost(table,matched)+matched*(conds.length-1)*COST.cpuOp,rows:outRows,matchedRows:matched};
+      alts.push(cand);
+      if(cand.cost<best.cost)best=cand;
+    });
+  });
+  best=Object.assign({},best);best.alternatives=alts;best.selectivity=sel;
+  return best;
+}
+/* Join 成本：left/right 為 {rows,cost,table,alias,joinColumn} */
+function joinCosts(left,right,indexState){
+  var outRows=Math.max(1,Math.round(left.rows*right.rows/
+    Math.max(colStats(left.table,left.joinColumn).ndistinct,colStats(right.table,right.joinColumn).ndistinct)));
+  var nlInnerCost,innerIdx=enabledIndexes(indexState,right.table,right.joinColumn)[0];
+  if(innerIdx){
+    var perOuter=Math.max(1,right.rows/Math.max(1,colStats(right.table,right.joinColumn).ndistinct));
+    nlInnerCost=indexScanCost(right.table,perOuter);
+  } else nlInnerCost=seqScanCost(right.table);
+  var nested={type:'Nested Loop Join',cost:left.cost+left.rows*nlInnerCost,rows:outRows,innerIndex:innerIdx?innerIdx.name:null};
+  var small=Math.min(left.rows,right.rows),large=Math.max(left.rows,right.rows);
+  var hash={type:'Hash Join',cost:left.cost+right.cost+small*COST.hashBuild+large*COST.hashProbe,rows:outRows};
+  var merge={type:'Merge Join',cost:left.cost+right.cost+sortCost(left.rows)+sortCost(right.rows)+(left.rows+right.rows)*COST.cpuTuple,rows:outRows};
+  return{nestedLoop:nested,hash:hash,merge:merge,outputRows:outRows};
+}
+function chooseJoin(left,right,indexState){
+  var c=joinCosts(left,right,indexState);
+  var all=[c.nestedLoop,c.hash,c.merge];
+  var best=all.reduce(function(a,b){return b.cost<a.cost?b:a;});
+  best=Object.assign({},best);best.alternatives=all;
+  return best;
+}
+
+function planQuery(sql,indexState){
+  indexState=indexState||defaultIndexState();
+  var ast=typeof sql==='string'?parseSQL(sql):sql;
+  var refs=[ast.from].concat(ast.joins);
+  /* 把 WHERE 條件分派到各表（本教學版：單表條件下推，跨表條件不支援） */
+  var condsByAlias={},selDetail=[];
+  refs.forEach(function(r){condsByAlias[r.alias]=[];});
+  ast.where.forEach(function(cond){
+    var ref=resolveAlias(ast,cond.column);
+    colStats(ref.table,cond.column.column);
+    condsByAlias[ref.alias].push(cond);
+    selDetail.push({cond:condText(cond),table:ref.table,alias:ref.alias,selectivity:selectivity(cond,ref.table)});
+  });
+  ast.select.forEach(function(s){
+    if(s.col&&s.col.column!=='*'){var r=resolveAlias(ast,s.col);colStats(r.table,s.col.column);}
+    if(s.agg&&s.arg&&!s.arg.star){var r2=resolveAlias(ast,s.arg);colStats(r2.table,s.arg.column);}
+  });
+  ast.groupBy.forEach(function(g){colStats(resolveAlias(ast,g).table,g.column);});
+  ast.orderBy.forEach(function(o){colStats(resolveAlias(ast,o.column).table,o.column.column);});
+
+  /* 邏輯計畫 */
+  function logicalScan(ref){
+    var n={type:'Scan',label:'Scan '+ref.table+' ('+ref.alias+')',children:[]};
+    if(condsByAlias[ref.alias].length)
+      n={type:'Filter',label:'Filter '+condsByAlias[ref.alias].map(condText).join(' AND '),children:[n]};
+    return n;
+  }
+  var logical=logicalScan(ast.from);
+  ast.joins.forEach(function(j){
+    logical={type:'Join',label:'Join ON '+j.on.left.qualifier+'.'+j.on.left.column+' = '+j.on.right.qualifier+'.'+j.on.right.column,
+      children:[logical,logicalScan(j)]};
+  });
+  if(ast.groupBy.length||ast.select.some(function(s){return s.agg;}))
+    logical={type:'Aggregate',label:'Aggregate'+(ast.groupBy.length?' GROUP BY '+ast.groupBy.map(function(g){return g.column;}).join(', '):''),children:[logical]};
+  logical={type:'Project',label:'Project '+ast.select.map(function(s){
+    return s.star?'*':s.agg?s.agg+'('+(s.arg.star?'*':s.arg.column)+')':s.col.column;}).join(', '),children:[logical]};
+  if(ast.orderBy.length)
+    logical={type:'Sort',label:'Sort '+ast.orderBy.map(function(o){return o.column.column+' '+o.dir;}).join(', '),children:[logical]};
+  if(ast.limit!=null)logical={type:'Limit',label:'Limit '+ast.limit,children:[logical]};
+
+  /* 實體計畫：左深 join 樹 */
+  function physicalScan(ref){
+    var conds=condsByAlias[ref.alias];
+    var choice=chooseScan(ref.table,conds,indexState);
+    return{node:{type:choice.type,
+      label:choice.type+(choice.index?' using '+choice.index:'')+' on '+ref.table+' ('+ref.alias+')'+
+        (conds.length?'  ['+conds.map(condText).join(' AND ')+']':''),
+      cost:choice.cost,rows:choice.rows,children:[],alternatives:choice.alternatives,selectivity:choice.selectivity},
+      rows:choice.rows,cost:choice.cost,table:ref.table,alias:ref.alias};
+  }
+  var cur=physicalScan(ast.from);
+  ast.joins.forEach(function(j){
+    var right=physicalScan(j);
+    /* 判斷 join 欄位各屬哪邊 */
+    function side(ref){
+      var r=resolveAlias(ast,ref);
+      return{alias:r.alias,table:r.table,column:ref.column};
+    }
+    var a=side(j.on.left),b=side(j.on.right),leftCol,rightCol;
+    if(b.alias===j.alias){rightCol=b.column;leftCol=a.column;}
+    else if(a.alias===j.alias){rightCol=a.column;leftCol=b.column;}
+    else throw new Error('JOIN ON 條件必須有一邊是新加入的表 '+j.alias);
+    var leftInfo={rows:cur.rows,cost:cur.cost,table:cur.table||ast.from.table,joinColumn:leftCol};
+    /* 左邊可能是 join 結果：ndistinct 用左表欄位統計近似（教學簡化） */
+    if(!TABLES[leftInfo.table].columns[leftCol]){
+      var owner=refs.filter(function(r){return TABLES[r.table].columns[leftCol];})[0];
+      if(owner)leftInfo.table=owner.table;
+    }
+    var rightInfo={rows:right.rows,cost:right.cost,table:j.table,joinColumn:rightCol};
+    var choice=chooseJoin(leftInfo,rightInfo,indexState);
+    var node={type:choice.type,label:choice.type+'  ON '+leftCol+' = '+j.alias+'.'+rightCol+
+        (choice.innerIndex?'  (inner index: '+choice.innerIndex+')':''),
+      cost:choice.cost,rows:choice.rows,children:[cur.node,right.node],alternatives:choice.alternatives};
+    cur={node:node,rows:choice.rows,cost:choice.cost,table:cur.table,alias:cur.alias};
+  });
+
+  var physical=cur.node,rows=cur.rows,cost=cur.cost;
+  if(ast.groupBy.length||ast.select.some(function(s){return s.agg;})){
+    var groups=1;
+    ast.groupBy.forEach(function(g){groups*=colStats(resolveAlias(ast,g).table,g.column).ndistinct;});
+    var aggRows=ast.groupBy.length?Math.min(rows,groups):1;
+    cost=cost+rows*COST.cpuOp*4;
+    physical={type:'HashAggregate',label:'HashAggregate'+(ast.groupBy.length?' GROUP BY '+ast.groupBy.map(function(g){return g.column;}).join(', '):''),
+      cost:cost,rows:aggRows,children:[physical]};rows=aggRows;
+  }
+  if(ast.orderBy.length){
+    cost=cost+sortCost(rows);
+    physical={type:'Sort',label:'Sort '+ast.orderBy.map(function(o){return o.column.column+' '+o.dir;}).join(', '),
+      cost:cost,rows:rows,children:[physical]};
+  }
+  if(ast.limit!=null){
+    rows=Math.min(rows,ast.limit);
+    physical={type:'Limit',label:'Limit '+ast.limit,cost:cost,rows:rows,children:[physical]};
+  }
+  return{ast:ast,logical:logical,physical:physical,totalCost:cost,estimatedRows:rows,selectivityDetail:selDetail};
+}
+
+/* ---------- UI ---------- */
+var PRESETS=[
+ {name:'主鍵點查',sql:"SELECT * FROM users WHERE id = 42"},
+ {name:'低選擇率（索引贏）',sql:"SELECT * FROM users WHERE email = 'a@example.com'"},
+ {name:'高命中率（Seq Scan 贏）',sql:"SELECT * FROM orders WHERE status = 'paid'"},
+ {name:'Join：小外表',sql:"SELECT u.name, o.total FROM users u JOIN orders o ON o.user_id = u.id WHERE u.id = 42"},
+ {name:'Join：大表對大表',sql:"SELECT u.country, COUNT(*) FROM users u JOIN orders o ON o.user_id = u.id GROUP BY u.country"},
+ {name:'三表 Join + 排序',sql:"SELECT p.name, SUM(oi.qty) FROM orders o JOIN order_items oi ON oi.order_id = o.id JOIN products p ON p.id = oi.product_id WHERE o.status = 'paid' GROUP BY p.name ORDER BY p.name LIMIT 10"},
+ {name:'範圍查詢',sql:"SELECT * FROM products WHERE price > 4500 AND category = 'wine'"}
+];
+var indexState=defaultIndexState();
+function $(id){return document.getElementById(id);}
+function esc(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;');}
+function fmt(n){return n>=1000?Math.round(n).toLocaleString('en-US'):String(Math.round(n*100)/100);}
+function renderPlan(node,showCost){
+  var html='<div class="node"><div>'+esc(node.label||node.type);
+  if(showCost&&node.cost!=null)html+=' <span class="cost">cost='+fmt(node.cost)+'</span> <span class="rows">rows≈'+fmt(node.rows)+'</span>';
+  html+='</div>';
+  if(showCost&&node.alternatives&&node.alternatives.length>1){
+    html+='<div class="mut">　考慮過：'+node.alternatives.map(function(a){
+      return esc(a.type+(a.index?'('+a.index+')':''))+'='+fmt(a.cost);}).join('、')+' → 選最便宜</div>';
+  }
+  (node.children||[]).forEach(function(c){html+=renderPlan(c,showCost);});
+  return html+'</div>';
+}
+function run(){
+  $('error').innerHTML='';
+  try{
+    var r=planQuery($('sql').value,indexState);
+    $('logical').innerHTML=renderPlan(r.logical,false);
+    $('physical').innerHTML=renderPlan(r.physical,true);
+    $('summary').textContent='總成本 ≈ '+fmt(r.totalCost)+'，估計輸出 ≈ '+fmt(r.estimatedRows)+' 列';
+    if(r.selectivityDetail.length){
+      var h='<table><tr><th>條件</th><th>資料表</th><th>選擇率</th><th>約命中列數</th></tr>';
+      r.selectivityDetail.forEach(function(d){
+        h+='<tr><td class="mono">'+esc(d.cond)+'</td><td>'+esc(d.table)+'</td><td>'+d.selectivity.toExponential(2)+
+           '（'+(d.selectivity*100).toFixed(3)+'%）</td><td>'+fmt(TABLES[d.table].rows*d.selectivity)+'</td></tr>';});
+      $('sel').innerHTML=h+'</table>';
+    }else $('sel').innerHTML='<p class="mut">沒有 WHERE 條件，選擇率 = 1（全表）。</p>';
+  }catch(e){
+    $('error').innerHTML='<div class="err">❌ '+esc(e.message)+'</div>';
+    $('summary').textContent='解析失敗';
+  }
+}
+function renderIndexes(){
+  $('indexes').innerHTML=INDEXES.map(function(ix){
+    return '<label class="idx"><input type="checkbox" data-idx="'+ix.name+'"'+(indexState[ix.name]?' checked':'')+
+      '><span class="mono">'+ix.name+'</span><span class="mut">'+ix.table+'.'+ix.column+'</span></label>';}).join('');
+  Array.prototype.forEach.call(document.querySelectorAll('[data-idx]'),function(cb){
+    cb.addEventListener('change',function(){indexState[cb.getAttribute('data-idx')]=cb.checked;run();});});
+}
+function renderTables(){
+  var h='';
+  Object.keys(TABLES).forEach(function(name){
+    var t=TABLES[name];
+    h+='<h3 class="mono">'+name+' <span class="mut">（'+fmt(t.rows)+' 列、'+fmt(t.pages)+' 頁）</span></h3><table><tr><th>欄位</th><th>型別</th><th>n_distinct</th><th>min–max</th><th>null 比例</th></tr>';
+    Object.keys(t.columns).forEach(function(c){var s=t.columns[c];
+      h+='<tr><td class="mono">'+c+'</td><td>'+s.type+'</td><td>'+fmt(s.ndistinct)+'</td><td>'+
+        (s.min!=null?s.min+' – '+s.max:'—')+'</td><td>'+(s.nullfrac||0)+'</td></tr>';});
+    h+='</table>';
+  });
+  $('tables').innerHTML=h;
+}
+$('presets').innerHTML=PRESETS.map(function(p,i){return '<button class="secondary" data-preset="'+i+'">'+esc(p.name)+'</button>';}).join('');
+Array.prototype.forEach.call(document.querySelectorAll('[data-preset]'),function(b){
+  b.addEventListener('click',function(){$('sql').value=PRESETS[+b.getAttribute('data-preset')].sql;run();});});
+$('run').addEventListener('click',run);
+renderIndexes();renderTables();run();
+
+window.__app={TABLES:TABLES,INDEXES:INDEXES,COST:COST,tokenize:tokenize,parseSQL:parseSQL,
+ selectivity:selectivity,chooseScan:chooseScan,joinCosts:joinCosts,chooseJoin:chooseJoin,
+ seqScanCost:seqScanCost,indexScanCost:indexScanCost,sortCost:sortCost,
+ planQuery:planQuery,defaultIndexState:defaultIndexState,PRESETS:PRESETS};
+</script>
+</body>
+</html>
